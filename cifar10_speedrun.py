@@ -18,228 +18,107 @@ import torchvision.transforms as T
 torch.backends.cudnn.benchmark = True
 
 #############################################
-#               Muon optimizer              #
+#            NorMuon optimizer              #
 #############################################
 
-@torch.compile(fullgraph=True)
-def _zeropower_via_newtonschulz5(
-    gradients_4d: list[torch.half],
-    filter_meta_data: list[tuple],
-    max_D: int,
-    max_K: int,
-    current_step: int,
-    total_steps: int,
-) -> list[torch.half]:
-    a, b, c = (3.4576, -4.7391, 2.0843)
-    eps_stable = 1e-05
-    eps_gms = 1e-05
-    progress_ratio = current_step / max(1, total_steps)
+def zeropower_via_newtonschulz5(G, steps=5):
+    """
+    Newton-Schulz iteration to compute the zeroth power / orthogonalization of G. 
+    Copied from https://github.com/KellerJordan/Muon/blob/master/muon. py
+    """
+    assert G.ndim >= 2
+    a, b, c = (3.4445, -4.7750,  2.0315)
+    X = G.bfloat16()
+    if G.size(-2) > G.size(-1):
+        X = X.mT
 
-    initial_target_mag = 0.5012
-    final_target_mag = 0.0786
-    target_magnitude = (
-        initial_target_mag * (1 - progress_ratio) + final_target_mag * progress_ratio
-    )
+    # Ensure spectral norm is at most 1
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    
+    # Perform the NS iterations
+    for _ in range(steps):
+        A = X @ X.mT
+        B = b * A + c * A @ A
+        X = a * X + B @ X
 
-    # Use stack instead of pre-allocated tensor for better performance
-    if not filter_meta_data:
-        return gradients_4d
-
-    grad_list = []
-    for meta in filter_meta_data:
-        original_shape, reshaped_D, reshaped_K, list_idx = meta
-        grad_to_orthogonalize = gradients_4d[list_idx]
-        g_reshaped = grad_to_orthogonalize.reshape(reshaped_D, reshaped_K)
-        padding_dims = (0, max_K - reshaped_K, 0, max_D - reshaped_D)
-        g_padded = F.pad(g_reshaped, padding_dims, "constant", 0)
-        grad_list.append(g_padded)
-
-    if not grad_list:
-        return gradients_4d
-
-    X = torch.stack(grad_list)
-    
-    # Fuse normalization operations for better performance
-    current_batch_mags = X.norm(dim=(1, 2), keepdim=True)
-    scale_factor = target_magnitude / (current_batch_mags + eps_gms)
-    X = X * scale_factor
-    
-    X_norm = X.norm(dim=(1, 2), keepdim=True)
-    X = X / (X_norm + eps_stable)
-    
-    transposed = False
-    if X.size(1) > X.size(2):
-        X = X.transpose(1, 2)
-        transposed = True
-    
-    # Unroll the loop for better performance
-    A = X @ X.transpose(1, 2)
-    B = b * A + c * (A @ A)
-    X = a * X + B @ X
-    
-    A = X @ X.transpose(1, 2)
-    B = b * A + c * (A @ A)
-    X = a * X + B @ X
-    
-    A = X @ X.transpose(1, 2)
-    B = b * A + c * (A @ A)
-    X = a * X + B @ X
-    
-    if transposed:
-        X = X.transpose(1, 2)
-        
-    final_orthogonalized_grads_list = [None] * len(gradients_4d)
-    for i, meta in enumerate(filter_meta_data):
-        original_shape, reshaped_D, reshaped_K, list_idx = meta
-        orthogonalized_g_padded = X[i]
-        orthogonalized_g_reshaped = orthogonalized_g_padded[:reshaped_D, :reshaped_K]
-        final_orthogonalized_grads_list[list_idx] = orthogonalized_g_reshaped.view(
-            original_shape
-        )
-    return final_orthogonalized_grads_list
+    if G.size(-2) > G.size(-1):
+        X = X.mT
+    return X
 
 
-class Muon(torch.optim.Optimizer):
-    def __init__(
-        self,
-        params,
-        lr=0.08,
-        momentum=0.88,
-        nesterov=True,
-        norm_freq=1,
-        total_train_steps=None,
-        weight_decay=0.0,
-    ):
-        defaults = dict(
-            lr=lr,
-            momentum=momentum,
-            nesterov=nesterov,
-            norm_freq=norm_freq,
-            total_train_steps=total_train_steps,
-            weight_decay=weight_decay,
-        )
+def normuon_update(grad, momentum, second_momentum, beta=0.95, beta2=0.95, ns_steps=5, nesterov=True):
+    """
+    NorMuon update rule with adaptive learning rate scaling.
+    From https://github.com/zichongli5/NorMuon/blob/master/normuon.py
+    """
+    momentum. lerp_(grad, 1 - beta)
+    update = grad. lerp_(momentum, beta) if nesterov else momentum
+    
+    original_shape = None
+    if update.ndim == 4:  # for the case of conv filters
+        original_shape = update.shape
+        update = update. reshape(update.size(0), -1)
+    
+    update = zeropower_via_newtonschulz5(update, steps=ns_steps)
+    
+    if original_shape is not None:
+        update = update.reshape(original_shape)
+    
+    ################ NorMuon specific ###################
+    vnorm = update.norm(dim=(-2,-1), keepdim=True)
+    v_mean = torch.mean(update * update, dim=-1, keepdim=True)
+    second_momentum.lerp_(v_mean, 1 - beta2)
+    step_size = 1 / second_momentum.sqrt().add_(1e-10)
+    update.mul_(step_size)
+    vnorm_new = update.norm(dim=(-2,-1), keepdim=True)
+    update.mul_(vnorm / (vnorm_new. add_(1e-10)))  # Keep update norm consistent
+    ##################################################
+    
+    update *= max(1, grad.size(-2) / grad.size(-1))**0.5
+    return update
+
+
+class NorMuon(torch.optim.Optimizer):
+    """
+    NorMuon optimizer - Muon with normalized adaptive scaling.
+    Modified for non-distributed single GPU training.
+    """
+    def __init__(self, params, lr=0.02, weight_decay=0, momentum=0.95, beta2=0.95, ns_steps=5):
+        defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, beta2=beta2, ns_steps=ns_steps)
         super().__init__(params, defaults)
-        self.step_count = 0
-        self.last_norm_step = 0
-        self.total_train_steps = total_train_steps
-        self.filter_params_meta = []
-        self.max_D, self.max_K = (0, 0)
-        for group in self.param_groups:
-            for p in group["params"]:
-                if len(p.shape) == 4 and p.requires_grad:
-                    reshaped_D = p.shape[0]
-                    reshaped_K = p.data.numel() // p.shape[0]
-                    self.filter_params_meta.append(
-                        {
-                            "param": p,
-                            "original_shape": p.data.shape,
-                            "reshaped_dims": (reshaped_D, reshaped_K),
-                        }
-                    )
-                    self.max_D = max(self.max_D, reshaped_D)
-                    self.max_K = max(self.max_K, reshaped_K)
-        self.max_D = max(1, self.max_D)
-        self.max_K = (
-            (max(1, self.max_K) + 15) // 16 * 16
-        )
-        self.current_grad_norms = None
 
     @torch.no_grad()
-    def step(self):
-        self.step_count += 1
-        group = self.param_groups[0]
-        progress = self.step_count / self.total_train_steps
-        group["norm_freq"] = 2 + int(15 * progress)
-        # Prepare momentum buffers and track meta data
-        filter_params_with_grad = []
-        filter_meta_for_current_step = []
-        momentum_buffers = [] if group["momentum_buffer_dtype"] == torch.half else None
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
 
-        for p_meta in self.filter_params_meta:
-            p = p_meta["param"]
-            if p.grad is not None:
-                filter_params_with_grad.append(p)
-                state = self.state[p]
-                if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(p.grad,
-                        dtype=group["momentum_buffer_dtype"],
-                        memory_format=torch.preserve_format)
-                if momentum_buffers is not None:
-                    momentum_buffers.append(state["momentum_buffer"])
-                filter_meta_for_current_step.append((
-                    p_meta["original_shape"],
-                    p_meta["reshaped_dims"][0],
-                    p_meta["reshaped_dims"][1],
-                    len(filter_params_with_grad) - 1  # Index in filter_params_with_grad
-                ))
-
-        if not filter_params_with_grad:
-            return
-
-        # Apply momentum and add gradients
-        if momentum_buffers is not None:
-            torch._foreach_mul_(momentum_buffers, group["momentum"])
-            grad_casts = [g.to(mb.dtype) for g, mb in zip([p.grad for p in filter_params_with_grad], momentum_buffers)]
-            torch._foreach_add_(momentum_buffers, grad_casts)
-        else:
-            momentum_buffers = [p.grad for p in filter_params_with_grad]
-
-        if group["nesterov"]:
-            nesterov_grads = torch._foreach_add(
-                [p.grad for p in filter_params_with_grad], momentum_buffers, alpha=group["momentum"])
-        else:
-            nesterov_grads = momentum_buffers
-
-        do_norm_scaling = (self.step_count - self.last_norm_step >= group["norm_freq"])
-        if do_norm_scaling:
-            self.last_norm_step = self.step_count
-            self.current_grad_norms = torch._foreach_norm(filter_params_with_grad)
-            scale_factors = [
-                (len(p.data) ** 0.5 / (n + 1e-07)).to(p.data.dtype)
-                for p, n in zip(filter_params_with_grad, self.current_grad_norms)]
-
-        final_orthogonalized_grads = _zeropower_via_newtonschulz5(
-            nesterov_grads,
-            filter_meta_for_current_step,
-            self.max_D,
-            self.max_K,
-            self.step_count,
-            self.total_train_steps,
-        )
-
-        # Apply updates in a single fused operation when possible
-        if do_norm_scaling:
-            # Scale gradients first
-            torch._foreach_mul_(filter_params_with_grad, scale_factors)
-            # Then apply the orthogonalized updates
-            torch._foreach_add_(
-                filter_params_with_grad,
-                final_orthogonalized_grads,
-                alpha=-group["lr"])
-        else:
-            # Apply optimizer step directly
-            torch._foreach_add_(
-                filter_params_with_grad,
-                final_orthogonalized_grads,
-                alpha=-group["lr"])
-
-        # Apply weight decay in a fused operation
-        weight_decay_factor = 1 - group["lr"] * group["weight_decay"]
-        if weight_decay_factor != 1.0:
-            torch._foreach_mul_(filter_params_with_grad, weight_decay_factor)
-
-    def zero_grad(self, set_to_none: bool = True):
         for group in self.param_groups:
             for p in group["params"]:
-                if p.grad is not None:
-                    if set_to_none:
-                        p.grad = None
-                    else:
-                        if p.grad.grad_fn is not None:
-                            p.grad.detach_()
-                        else:
-                            p.grad.requires_grad_(False)
-                        p.grad.zero_()
+                if p. grad is None:
+                    continue
+                
+                state = self.state[p]
+                if len(state) == 0:
+                    state["momentum_buffer"] = torch.zeros_like(p)
+                    state["second_momentum_buffer"] = torch.zeros_like(p[.. ., 0:1])
+                
+                update = normuon_update(
+                    p.grad, 
+                    state["momentum_buffer"], 
+                    state["second_momentum_buffer"],
+                    beta=group["momentum"],
+                    beta2=group["beta2"],
+                    ns_steps=group. get("ns_steps", 5)
+                )
+                
+                if group["weight_decay"]:
+                    p.mul_(1 - group["lr"] * group["weight_decay"])
+                
+                p.add_(update. reshape(p.shape), alpha=-group["lr"])
+
+        return loss
 
 #############################################
 #                DataLoader                 #
@@ -249,7 +128,7 @@ CIFAR_MEAN = torch.tensor((0.4914, 0.4822, 0.4465), dtype=torch.half)
 CIFAR_STD = torch.tensor((0.247, 0.2435, 0.2616), dtype=torch.half)
 
 @torch.compile()
-def batch_color_jitter(inputs, brightness_range: float, contrast_range: float):
+def batch_color_jitter(inputs, brightness_range:  float, contrast_range: float):
     B = inputs.shape[0]
     device = inputs.device
     dtype = inputs.dtype
@@ -287,10 +166,10 @@ def batch_crop(images, crop_size):
     x_indices = x_start_coords_expanded + base_x_coords
     x_indices = x_indices.expand(B, C, crop_size, crop_size)
     batch_indices = (
-        torch.arange(B, device=images.device).view(B, 1, 1, 1).expand_as(y_indices)
+        torch.arange(B, device=images. device).view(B, 1, 1, 1).expand_as(y_indices)
     )
     channel_indices = (
-        torch.arange(C, device=images.device).view(1, C, 1, 1).expand_as(y_indices)
+        torch. arange(C, device=images.device).view(1, C, 1, 1).expand_as(y_indices)
     )
     cropped_images = images[batch_indices, channel_indices, y_indices, x_indices]
     return cropped_images
@@ -321,7 +200,6 @@ class CifarLoader:
         self.batch_size = batch_size
         self.drop_last = train
         self.shuffle = train
-        # Pre-allocate indices tensor for better performance
         self._indices = torch.empty(len(self.images), dtype=torch.long, device="cuda")
 
     def __len__(self):
@@ -332,13 +210,10 @@ class CifarLoader:
         )
 
     def __iter__(self):
-
         if self.epoch == 0:
-            images = self.proc_images["norm"] = self.normalize(self.images)
-            # Pre-flip images in order to do every-other epoch flipping scheme
-            if self.aug.get("flip", False):
+            images = self.proc_images["norm"] = self.normalize(self. images)
+            if self.aug. get("flip", False):
                 images = self.proc_images["flip"] = batch_flip_lr(images)
-            # Pre-pad images to save time when doing random translation
             pad = self.aug.get("translate", 0)
             if pad > 0:
                 self.proc_images["pad"] = F.pad(images, (pad,)*4, "reflect")
@@ -349,10 +224,10 @@ class CifarLoader:
             images = self.proc_images["flip"]
         else:
             images = self.proc_images["norm"]
-        # Flip all images together every other epoch. This increases diversity relative to random flipping
-        if self.aug.get("flip", False):
+        
+        if self.aug. get("flip", False):
             if self.epoch % 2 == 1:
-                images = images.flip(-1)
+                images = images. flip(-1)
 
         color_jitter_config = self.aug.get("color_jitter", {"enabled": False})
         if color_jitter_config.get("enabled", False):
@@ -379,7 +254,6 @@ class BatchNorm(nn.BatchNorm2d):
     def __init__(self, num_features, momentum=0.5566, eps=1e-12):
         super().__init__(num_features, eps=eps, momentum=1-momentum)
         self.weight.requires_grad = False
-        # Note that PyTorch already initializes the weights to one and bias to zero
 
 class Conv(nn.Conv2d):
     def __init__(self, in_channels, out_channels):
@@ -387,8 +261,8 @@ class Conv(nn.Conv2d):
 
     def reset_parameters(self):
         super().reset_parameters()
-        w = self.weight.data
-        torch.nn.init.dirac_(w[:w.size(1)])
+        w = self.weight. data
+        torch.nn.init.dirac_(w[: w.size(1)])
 
 class ConvGroup(nn.Module):
     def __init__(self, channels_in, channels_out):
@@ -421,7 +295,7 @@ class CifarNet(nn.Module):
         )
         self.whiten.weight.requires_grad = False
         self.layers = nn.Sequential(
-            nn.GELU(),
+            nn. GELU(),
             ConvGroup(whiten_width,     widths["block1"]),
             ConvGroup(widths["block1"], widths["block2"]),
             ConvGroup(widths["block2"], widths["block3"]),
@@ -437,10 +311,10 @@ class CifarNet(nn.Module):
             if hasattr(m, "reset_parameters"):
                 m.reset_parameters()
         w = self.head.weight.data
-        w.mul_(1.0 / w.std())
+        w. mul_(1. 0 / w.std())
 
     def init_whiten(self, train_images, eps=0.0005):
-        c, (h, w) = (train_images.shape[1], self.whiten.weight.shape[2:])
+        c, (h, w) = (train_images.shape[1], self.whiten.weight.shape[2: ])
         patches = (
             train_images.unfold(2, h, 1)
             .unfold(3, w, 1)
@@ -449,13 +323,11 @@ class CifarNet(nn.Module):
             .float()
         )
         patches_flat = patches.view(len(patches), -1)
-        # Use more efficient covariance computation with SVD for better numerical stability
-        est_patch_covariance = torch.mm(patches_flat.t(), patches_flat) / len(patches_flat)
+        est_patch_covariance = torch.mm(patches_flat. t(), patches_flat) / len(patches_flat)
         U, S, V = torch.svd(est_patch_covariance)
-        # More stable inverse square root computation
         inv_sqrt_S = torch.rsqrt(S + eps)
-        eigenvectors_scaled = (U * inv_sqrt_S.unsqueeze(0)).T.reshape(-1, c, h, w)
-        self.whiten.weight.data[:] = torch.cat(
+        eigenvectors_scaled = (U * inv_sqrt_S. unsqueeze(0)).T. reshape(-1, c, h, w)
+        self.whiten.weight.data[: ] = torch.cat(
             (eigenvectors_scaled, -eigenvectors_scaled)
         )
 
@@ -485,16 +357,16 @@ def print_columns(columns_list, is_head=False, is_final_entry=False):
 logging_columns_list = ["run   ", "epoch", "train_acc", "val_acc", "tta_val_acc", "time_seconds"]
 def print_training_details(variables, is_final_entry):
     formatted = []
-    for col in logging_columns_list:
-        var = variables.get(col.strip(), None)
+    for col in logging_columns_list: 
+        var = variables. get(col. strip(), None)
         if type(var) in (int, str):
             res = str(var)
         elif type(var) is float:
-            res = "{:0.4f}".format(var)
+            res = "{: 0.4f}".format(var)
         else:
             assert var is None
             res = ""
-        formatted.append(res.rjust(len(col)))
+        formatted.append(res. rjust(len(col)))
     print_columns(formatted, is_final_entry=is_final_entry)
 
 ############################################
@@ -513,7 +385,7 @@ def infer(model, loader, tta_level=0):
         batch_size = images_batch.shape[0]
         padded_inputs = F.pad(images_batch, (pad,) * 4, "reflect")
         crop_tl = padded_inputs[:, :, 0:32, 0:32]
-        crop_br = padded_inputs[:, :, 2:34, 2:34]
+        crop_br = padded_inputs[:, : , 2: 34, 2:34]
         base_views = torch.cat([images_batch, crop_tl, crop_br], dim=0)
         flipped_views = base_views.flip(-1)
         combined_inputs = torch.cat([base_views, flipped_views], dim=0)
@@ -532,9 +404,9 @@ def infer(model, loader, tta_level=0):
             pad = 1
             n = test_images.shape[0]
             all_logits_list = []
-            for inputs_batch in test_images.split(B):
+            for inputs_batch in test_images. split(B):
                 inputs_batch = inputs_batch.contiguous(
-                    memory_format=torch.channels_last
+                    memory_format=torch. channels_last
                 )
                 all_logits_list.append(model(inputs_batch).clone())
             initial_logits = torch.cat(all_logits_list, dim=0)
@@ -554,14 +426,14 @@ def infer(model, loader, tta_level=0):
                 images_batch = test_images[batch_indices]
                 logits_batch = _get_tta_logits(
                     model,
-                    images_batch.contiguous(memory_format=torch.channels_last),
+                    images_batch. contiguous(memory_format=torch. channels_last),
                     pad,
                 )
                 tta_logits_parts.append(logits_batch)
 
             if tta_logits_parts:
                 all_tta_logits_for_uncertain = torch.cat(tta_logits_parts, dim=0)
-                final_logits = initial_logits.clone()
+                final_logits = initial_logits. clone()
                 final_logits[uncertain_indices] = all_tta_logits_for_uncertain
                 return final_logits
             return initial_logits
@@ -574,12 +446,12 @@ def infer(model, loader, tta_level=0):
             return torch.cat(
                 [infer_fn(inputs, model) for inputs in test_images.split(2000)]
             )
-    else:  # tta_level == 2
+    else:
         return tta(model, test_images)
 
 def evaluate(model, loader, tta_level=0):
     logits = infer(model, loader, tta_level)
-    return (logits.argmax(1) == loader.labels).float().mean().item()
+    return (logits. argmax(1) == loader.labels).float().mean().item()
 
 ############################################
 #                Training                  #
@@ -589,7 +461,7 @@ def main(run, model):
     training_batch_size = 1536
     bias_lr = 0.0573
     head_lr = 0.5415
-    wd = 1.0418e-06 * training_batch_size
+    wd = 1. 0418e-06 * training_batch_size
     test_loader = CifarLoader("cifar10", train=False, batch_size=2000)
     train_loader = CifarLoader(
         "cifar10",
@@ -601,16 +473,16 @@ def main(run, model):
             "color_jitter": {
                 "enabled": True,
                 "brightness_range": 0.1399,
-                "contrast_range": 0.1308,
+                "contrast_range":  0.1308,
             },
         },
     )
     if run == "warmup":
-        train_loader.labels = torch.randint(
+        train_loader. labels = torch.randint(
             0, 10, size=(len(train_loader.labels),), device=train_loader.labels.device
         )
         train_loader.images = torch.randn_like(
-            train_loader.images, device=train_loader.images.device
+            train_loader. images, device=train_loader. images.device
         )
         test_loader.labels = torch.randint(
             0, 10, size=(len(test_loader.labels),), device=test_loader.labels.device
@@ -618,43 +490,52 @@ def main(run, model):
         test_loader.images = torch.randn_like(
             test_loader.images, device=test_loader.images.device
         )
-    total_train_steps = ceil(7.65 * len(train_loader))
+    
+    total_train_steps = ceil(7. 65 * len(train_loader))
     whiten_bias_train_steps = ceil(0.2 * len(train_loader))
     model.reset()
+    
     filter_params = [
         p for p in model.parameters() if len(p.shape) == 4 and p.requires_grad
     ]
     norm_biases = [
         p for n, p in model.named_parameters() if "norm" in n and p.requires_grad
     ]
+    
+    # Use NorMuon for convolutional filters, SGD for biases and head
     param_configs = [
         dict(params=[model.whiten.bias], lr=bias_lr, weight_decay=wd / bias_lr),
         dict(params=norm_biases, lr=bias_lr, weight_decay=wd / bias_lr),
         dict(params=[model.head.weight], lr=head_lr, weight_decay=wd / head_lr),
     ]
+    
     optimizer1 = torch.optim.SGD(
         param_configs, momentum=0.825, nesterov=True, fused=True
     )
-    optimizer2 = Muon(
+    
+    # NorMuon optimizer for filter parameters
+    optimizer2 = NorMuon(
         filter_params,
         lr=0.205,
         momentum=0.655,
-        nesterov=True,
-        norm_freq=4,
-        total_train_steps=total_train_steps,
+        beta2=0.95,
         weight_decay=wd,
+        ns_steps=5,
     )
-    optimizer2.param_groups[0]["momentum_buffer_dtype"] = torch.half
+    
     optimizers = [optimizer1, optimizer2]
     for opt in optimizers:
         for group in opt.param_groups:
             group["initial_lr"] = group["lr"]
-    # For accurately timing GPU code
+    
+    # Timing setup
     starter = torch.cuda.Event(enable_timing=True)
     ender = torch.cuda.Event(enable_timing=True)
     time_seconds = 0.0
+    
     def start_timer():
         starter.record()
+    
     def stop_timer():
         ender.record()
         torch.cuda.synchronize()
@@ -664,18 +545,15 @@ def main(run, model):
     step = 0
     start_timer()
     with torch.no_grad():
-        train_images = train_loader.normalize(train_loader.images[:960])
+        train_images = train_loader.normalize(train_loader.images[: 960])
         model.init_whiten(train_images)
 
-    # Precompute LR factors to reduce computation in training loop
     lr_factor1_base = 1.0 / max(1, whiten_bias_train_steps)
     lr_factor2_base = 1.0 / total_train_steps
 
-    # Precompute some values to reduce computation in training loop
     lr_factor1_initial = optimizer1.param_groups[0]["initial_lr"]
     lr_factors2_initial = [group["initial_lr"] for group in optimizer1.param_groups[1:] + optimizer2.param_groups]
 
-    # Compile the forward pass function with reduced overhead
     @torch.compile(mode="max-autotune", fullgraph=True)
     def forward_step(inputs, labels, whiten_bias_grad):
         outputs = model(inputs, whiten_bias_grad=whiten_bias_grad)
@@ -683,41 +561,28 @@ def main(run, model):
         return loss
 
     for epoch in range(ceil(total_train_steps / len(train_loader))):
-        ####################
-        #     Training     #
-        ####################
         model.train()
-        for inputs, labels in train_loader:
-            # Determine if we should train whiten bias
+        for inputs, labels in train_loader: 
             whiten_bias_grad = step < whiten_bias_train_steps
-            
-            # Execute training step
             loss = forward_step(inputs, labels, whiten_bias_grad)
             loss.backward()
 
-            # Update learning rates more efficiently
             lr_factor1 = 1 - step * lr_factor1_base
             lr_factor2 = 1 - step * lr_factor2_base
 
-            # Apply learning rates in a fused way
             optimizer1.param_groups[0]["lr"] = lr_factor1_initial * lr_factor1
             for i, group in enumerate(optimizer1.param_groups[1:] + optimizer2.param_groups):
                 group["lr"] = lr_factors2_initial[i] * lr_factor2
 
-            # Optimizer steps
             for opt in optimizers:
-                opt.step()
+                opt. step()
                 opt.zero_grad(set_to_none=True)
 
             step += 1
             if step >= total_train_steps:
                 break
-        if step >= total_train_steps:
+        if step >= total_train_steps: 
             break
-
-    ####################
-    #  TTA Evaluation  #
-    ####################
 
     tta_val_acc = evaluate(model, test_loader, tta_level=2)
     stop_timer()
@@ -727,7 +592,7 @@ def main(run, model):
     print_training_details(locals(), is_final_entry=True)
     return (val_acc, tta_val_acc, time_seconds)
 
-if __name__ == "__main__":
+if __name__ == "__main__": 
     model = CifarNet().cuda().to(memory_format=torch.channels_last)
     model.compile(mode="max-autotune")
     print_columns(logging_columns_list, is_head=True)
@@ -742,11 +607,11 @@ if __name__ == "__main__":
         accs_so_far = [a for _, a, _ in results]
         times_so_far = [t for _, _, t in results]
         print(
-            f"Mean accuracy after {run + 1} runs: {sum(accs_so_far) / len(accs_so_far):.6f} | Mean time: {sum(times_so_far) / len(times_so_far):.6f}s", end='\r', flush=True
+            f"Mean accuracy after {run + 1} runs:  {sum(accs_so_far) / len(accs_so_far):.6f} | Mean time: {sum(times_so_far) / len(times_so_far):.6f}s", end='\r', flush=True
         )
     print()
     _, accs, times = zip(*results)
     accs = torch.tensor(accs)
     times = torch.tensor(times)
-    print("Accuracies: Mean: %.6f    Std: %.6f" % (accs.mean(), accs.std()))
+    print("Accuracies:  Mean:  %. 6f    Std: %.6f" % (accs.mean(), accs.std()))
     print("Times (s):  Mean: %.6f    Std: %.6f" % (times.mean(), times.std()))
